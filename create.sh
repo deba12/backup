@@ -64,6 +64,47 @@ started=$SECONDS
 archive_name=""  # set once borg create made an archive (also with warnings)
 free_gb=""       # set by the MIN_FREE_GB check
 
+# statistics for the report, empty when unknown
+files_total="" files_added="" files_modified=""           # borg create: files in the archive, new, changed
+size_original="" size_compressed="" size_deduplicated=""  # borg create, in bytes; deduplicated = new data
+pruned_count="" pruned_names=""                           # borg prune: archives removed, names one per line
+pruned_size=""                                            # borg prune: their own data ("867 B", as borg prints)
+compact_freed=""                                          # borg compact: space freed ("2.31 kB")
+
+borg_err=""          # file with the stderr of the last borg command, see show_borg_err
+borg_pending=false   # true while that stderr has not been shown yet
+
+# show_borg_err [<regex>]: shows the stderr of the last borg command. Its file lists ("A path", "M path") are
+# only counted, lines matching the regex (the command's own report: statistics, archive lists) go to stdout,
+# the rest (warnings, errors) to stderr. Remote messages end with \r instead of \n.
+show_borg_err() {
+    borg_pending=false
+    tr '\r' '\n' < "$borg_err" | awk -v report="${1-}" '
+        /^[AM] / { next }
+        report != "" && $0 ~ report { print; next }
+        /./ { print > "/dev/stderr" }'
+}
+
+# json_number <key> <json>: the first whole-number value of the key; borg prints its JSON with one key per
+# line ("nfiles": 3,)
+json_number() {
+    sed -n "s/^ *\"$1\": \([0-9][0-9]*\),\{0,1\}\$/\1/p" <<< "$2" | head -1
+}
+
+# human_size <bytes>: like borg prints sizes (decimal units): 867 B, 300.94 kB, 16.31 GB
+human_size() {
+    awk -v b="$1" 'BEGIN { split("B kB MB GB TB PB", unit, " "); i = 1
+        while (b >= 1000 && i < 6) { b /= 1000; i++ }
+        if (i == 1) printf "%d B", b; else printf "%.2f %s", b, unit[i] }'
+}
+
+# size_bytes <size as borg prints it>: "300.94 kB" -> 300940; empty when not readable
+size_bytes() {
+    awk -v s="$1" 'BEGIN { n = split(s, p, " "); sub(/^-/, "", p[1])
+        f["B"] = 1; f["kB"] = 1e3; f["MB"] = 1e6; f["GB"] = 1e9; f["TB"] = 1e12; f["PB"] = 1e15
+        if (n == 2 && p[1] ~ /^[0-9.]+$/ && (p[2] in f)) printf "%.0f", p[1] * f[p[2]] }'
+}
+
 # http_request <url> [<json body>]: GET, or POST of a JSON body, with curl or GNU wget ($http_client, chosen
 # in include.sh). The URL goes in on stdin (curl -K -, wget -i -), so tokens in it do not show in the process list.
 http_request() {
@@ -114,6 +155,29 @@ report_text() {
     if [ -n "$archive_name" ]; then
         text="${text}"$'\n'"Archive: ${archive_name}"
     fi
+    if [ -n "$files_total" ]; then
+        text="${text}"$'\n'"Files: ${files_total} (${files_added:-?} added, ${files_modified:-?} modified)"
+    fi
+    if [ -n "$size_original" ]; then
+        text="${text}"$'\n'"Size: $(human_size "$size_original"), $(human_size "$size_compressed") compressed"
+        text="${text}, $(human_size "$size_deduplicated") new"
+    fi
+    if [ "$pruned_count" = 0 ]; then
+        text="${text}"$'\n'"Pruned: nothing"
+    elif [ -n "$pruned_count" ]; then
+        local names
+        names=$(head -3 <<< "$pruned_names" | paste -sd, - | sed 's/,/, /g')
+        if [ "$pruned_count" -gt 3 ]; then
+            names="${names} and $((pruned_count - 3)) more"
+        fi
+        text="${text}"$'\n'"Pruned: ${pruned_count} archive$([ "$pruned_count" -eq 1 ] || echo s) (${names})"
+        if [ -n "$pruned_size" ]; then
+            text="${text}, ${pruned_size} deleted"
+        fi
+    fi
+    if [ -n "$compact_freed" ]; then
+        text="${text}"$'\n'"Compacted: ${compact_freed} freed"
+    fi
     if [ -n "$free_gb" ]; then
         text="${text}"$'\n'"Free on remote: ${free_gb} GB"
     fi
@@ -148,6 +212,12 @@ notify() {
         json="${json},\"project\":$(json_string "${PROJECT_NAME:-}"),\"host\":$(json_string "$host")"
         json="${json},\"status\":${status},\"result\":$(json_string "$result")"
         json="${json},\"errors\":$(json_string "${errors%$'\n'}"),\"archive\":$(json_string "$archive_name")"
+        json="${json},\"files\":${files_total:-null},\"files_added\":${files_added:-null}"
+        json="${json},\"files_modified\":${files_modified:-null},\"original_bytes\":${size_original:-null}"
+        json="${json},\"compressed_bytes\":${size_compressed:-null}"
+        json="${json},\"deduplicated_bytes\":${size_deduplicated:-null},\"pruned\":${pruned_count:-null}"
+        json="${json},\"pruned_bytes\":$(size_bytes "$pruned_size" | grep . || echo null)"
+        json="${json},\"compacted_bytes\":$(size_bytes "$compact_freed" | grep . || echo null)"
         json="${json},\"free_gb\":${free_gb:-null},\"duration_s\":$((SECONDS - started))}"
         if ! http_request "$WEBHOOK_URL" "$json"; then
             echo "$(date '+%F %T') ${PROJECT_NAME:-backup}: could not send the WEBHOOK_URL notification" >&2
@@ -165,6 +235,12 @@ on_exit() {
     trap '' PIPE  # stdout may be a broken pipe: writes then fail instead of killing the alert
     if [ "$code" -gt "$status" ]; then
         status=$code
+    fi
+    if [ -n "$borg_err" ]; then
+        if $borg_pending; then
+            show_borg_err  # a signal ended the script during a borg command: its messages go to stderr
+        fi
+        rm -f "$borg_err"
     fi
     if ! $finished && [ -z "$errors" ]; then
         # an exit before the end that reported nothing (an exit in a hook, a signal bash does not pass on)
@@ -214,6 +290,9 @@ trap 'step_failed 2 "Backup interrupted by a signal"; exit 2' INT TERM HUP QUIT 
 
 NOW=$(date +"%Y%m%d-%H%M%S");
 
+# borg's stderr is kept here to count files and read statistics (mode 600: it lists file names)
+borg_err=$(mktemp "${TMPDIR:-/tmp}/borg-backup.XXXXXX") || die "Cannot create a temporary file"
+
 
 # ssh returns the remote command's exit code (test: 1 = no repository yet) or 255 when ssh itself fails.
 # Anything but 255 goes to init: a restricted shell may refuse test or mkdir, and borg init copes with an
@@ -243,7 +322,8 @@ elif [ "$repo_check" -ne 0 ]; then
 fi
 
 echo "Starting backup"
-create_cmd=(borg create --compression "${BORG_COMPRESSION}" --exclude-caches)
+# --json: the statistics on stdout; --list --filter=AM: new and changed files on stderr, to be counted
+create_cmd=(borg create --json --list --filter=AM --compression "${BORG_COMPRESSION}" --exclude-caches)
 
 config_list PATTERNS_TO_EXCLUDE patterns
 for pattern in "${list[@]}"; do
@@ -271,11 +351,23 @@ if [ "$before_exit" -ne 0 ]; then
     step_failed 2 "EXEC_BEFORE failed (exit ${before_exit})"
 fi
 
-"${create_cmd[@]}"
+# borg commands get /dev/null as stdin: a question (e.g. about a moved repository) gets "no" instead of waiting
+# unseen, as their stderr goes to a file
+borg_pending=true
+create_json=$("${create_cmd[@]}" < /dev/null 2> "$borg_err")
 backup_exit=$?
 if [ "$backup_exit" -le 1 ]; then
     archive_name="${PROJECT_NAME}-${NOW}"
+    files_total=$(json_number nfiles "$create_json")
+    size_original=$(json_number original_size "$create_json")
+    size_compressed=$(json_number compressed_size "$create_json")
+    size_deduplicated=$(json_number deduplicated_size "$create_json")
+    if [ -n "$files_total" ]; then
+        files_added=$(tr '\r' '\n' < "$borg_err" | grep -c '^A ')
+        files_modified=$(tr '\r' '\n' < "$borg_err" | grep -c '^M ')
+    fi
 fi
+show_borg_err
 if [ "$backup_exit" -ne 0 ]; then
     step_failed "$backup_exit" "borg create failed"
 else
@@ -286,7 +378,8 @@ run_after
 
 echo "Pruning repository"
 
-prune_cmd=(borg prune --glob-archives "${PROJECT_NAME}-*" --keep-daily "${BORG_KEEP_DAILY}")
+# --list: which archives are kept and pruned; --stats: how much of their own data the pruned ones had
+prune_cmd=(borg prune --list --stats --glob-archives "${PROJECT_NAME}-*" --keep-daily "${BORG_KEEP_DAILY}")
 
 if [ "$BORG_KEEP_WEEKLY" -gt 0 ]; then
     prune_cmd+=(--keep-weekly "${BORG_KEEP_WEEKLY}")
@@ -296,8 +389,18 @@ if [ "$BORG_KEEP_MONTHLY" -gt 0 ]; then
 fi
 
 echo "${prune_cmd[*]}"
-"${prune_cmd[@]}"
+borg_pending=true
+"${prune_cmd[@]}" < /dev/null 2> "$borg_err"
 prune_exit=$?
+if [ "$prune_exit" -eq 0 ]; then
+    # "Pruning archive (1/2):   <name>   <date> [<id>]" and "Deleted data:  -1.23 GB  -1.10 GB  -240.00 MB"
+    # (borg 1.1: "Pruning archive:   <name> ...")
+    pruned_names=$(tr '\r' '\n' < "$borg_err" | awk '/^Pruning archive/ { sub(/^[^:]*: */, ""); print $1 }')
+    pruned_count=$(grep -c . <<< "$pruned_names")
+    pruned_size=$(tr '\r' '\n' < "$borg_err" | awk '/^Deleted data:/ { sub(/^-/, "", $7); print $7, $8; exit }')
+fi
+prune_report='^(Keeping|Pruning|Would prune)|^-+$|^ +(Original size|Unique chunks)'
+show_borg_err "${prune_report}|^(Deleted data|All archives|Chunk index):"
 if [ "$prune_exit" -ne 0 ]; then
     step_failed "$prune_exit" "borg prune failed"
 fi
@@ -308,8 +411,15 @@ if ! [[ "$borg_version" =~ ^[0-9]+\.[0-9]+ ]]; then
     step_failed 2 "Cannot read the borg version (\"$(borg --version 2>&1 | head -1)\"), repository not compacted"
 elif [ "$(printf '%s\n%s\n' 1.2 "$borg_version" | sort -V | head -1)" = 1.2 ]; then
     echo "Compacting repository"
-    borg compact
+    # --info for "compaction freed about 2.31 kB repository space." (from the remote: "Remote: compaction ...")
+    borg_pending=true
+    borg compact --info < /dev/null 2> "$borg_err"
     compact_exit=$?
+    if [ "$compact_exit" -eq 0 ]; then
+        compact_freed=$(tr '\r' '\n' < "$borg_err" \
+            | sed -n 's/.*compaction freed about \(.*\) repository space\..*/\1/p' | head -1)
+    fi
+    show_borg_err 'compaction freed about|Storage quota:'
     if [ "$compact_exit" -ne 0 ]; then
         step_failed "$compact_exit" "borg compact failed"
     fi

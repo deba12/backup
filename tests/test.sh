@@ -12,13 +12,20 @@ failed=0
 failures=()
 
 # a borg in front of the real one: FAIL_BORG=<subcommand> makes that subcommand fail with exit $FAIL_BORG_CODE
-# (default 2); FAKE_BORG_VERSION replaces the output of borg --version
+# (default 2); SLOW_BORG=<subcommand> makes it write to stderr, touch $SLOW_BORG_MARK and take 3 s;
+# FAKE_BORG_VERSION replaces the output of borg --version
 mkdir -p "$work/bin"
 cat > "$work/bin/borg" <<'EOF'
 #!/bin/sh
 if [ -n "${FAIL_BORG:-}" ] && [ "$1" = "$FAIL_BORG" ]; then
     echo "fake borg: injected failure" >&2
     exit "${FAIL_BORG_CODE:-2}"
+fi
+if [ -n "${SLOW_BORG:-}" ] && [ "$1" = "$SLOW_BORG" ]; then
+    echo "fake borg: slow $1 still running" >&2
+    touch "$SLOW_BORG_MARK"
+    sleep 3
+    exit 0
 fi
 if [ -n "${FAKE_BORG_VERSION:-}" ] && [ "$1" = "--version" ]; then
     echo "$FAKE_BORG_VERSION"
@@ -170,6 +177,8 @@ rc_is() { [ "$rc" -eq "$1" ]; }
 err_has() { grep -qi -- "$1" "$case_dir/err"; }
 eq() { [ "$1" -eq "$2" ]; }
 contains() { [[ "$1" == *"$2"* ]]; }
+matches() { [[ "$1" =~ $2 ]]; }
+not() { ! "$@"; }
 
 test_backup_ok() {
     new_case "$work/repo-ok"
@@ -628,6 +637,90 @@ test_success_hook_not_from_environment() {
     EXEC_ON_SUCCESS="touch $case_dir/marks/leaked" run_create
     check "exit 0 (got $rc)" rc_is 0
     check "EXEC_ON_SUCCESS from the environment did not run" no_mark leaked
+}
+
+test_stats() {
+    # two runs: the second adds and changes a file, and prunes the first archive (keep 1 daily, 0 weekly/monthly)
+    new_case "$work/repo-stats"
+    set_success_hook
+    set_conf BORG_KEEP_DAILY 1
+    set_conf BORG_KEEP_WEEKLY 0
+    set_conf BORG_KEEP_MONTHLY 0
+    # borg's files cache never keeps the file(s) with the newest ctime of a run, so that one counts as added
+    # again on the next run; data.bin is older than "newest", so it is known on the second run ("modified")
+    echo newest > "$case_dir/src/newest"
+    run_create
+    check "first run: exit 0 (got $rc)" rc_is 0
+    check "first run: all files added" success_got "^Files: 2 (2 added, 0 modified)$"
+    check "first run: sizes" success_got "^Size: 100.[0-9]* kB, 100.[0-9]* kB compressed, 100.[0-9]* kB new$"
+    check "first run: nothing pruned" success_got "^Pruned: nothing$"
+    check "first run: compacted" success_got "^Compacted: [0-9.]* [kMG]\{0,1\}B freed$"
+    local first
+    first=$(sed -n 's/^Archive: //p' "$case_dir/marks/success")
+    sleep 1  # archive names have seconds
+    echo changed >> "$case_dir/src/data.bin"
+    echo new > "$case_dir/src/new.txt"
+    run_create
+    check "second run: exit 0 (got $rc)" rc_is 0
+    check "second run: new.txt and newest added, data.bin modified" success_got "^Files: 3 (2 added, 1 modified)$"
+    check "second run: sizes" success_got "^Size: 100.[0-9]* kB, 100.[0-9]* kB compressed, [0-9.]* [kM]\{0,1\}B new$"
+    check "second run: the first archive pruned" success_got "^Pruned: 1 archive (${first}), [0-9.]* [kMG]\{0,1\}B deleted$"
+    check "second run: compacted" success_got "^Compacted: [0-9.]* [kMG]\{0,1\}B freed$"
+    check "one archive left" eq "$(archives "$work/repo-stats")" 1
+    check "no file names in the log" not grep -q "^[AM] " "$case_dir/out"
+    check "prune list in the log" grep -q "^Pruning archive" "$case_dir/out"
+    check "compact result in the log" grep -q "compaction freed about" "$case_dir/out"
+    check "nothing on stderr" [ ! -s "$case_dir/err" ]
+}
+
+test_stats_in_webhook() {
+    new_case "$work/repo-stats-hook"
+    set_conf WEBHOOK_URL "$case_url/hook"
+    set_conf NOTIFY_ON always
+    run_create
+    check "exit 0 (got $rc)" rc_is 0
+    check "files" [ "$(request_json /hook files)" = 1 ]
+    check "files_added" [ "$(request_json /hook files_added)" = 1 ]
+    check "files_modified" [ "$(request_json /hook files_modified)" = 0 ]
+    check "original_bytes" matches "$(request_json /hook original_bytes)" '^100[0-9]{3}$'
+    check "compressed_bytes" matches "$(request_json /hook compressed_bytes)" '^[0-9]+$'
+    check "deduplicated_bytes" matches "$(request_json /hook deduplicated_bytes)" '^[0-9]+$'
+    check "pruned" [ "$(request_json /hook pruned)" = 0 ]
+    check "pruned_bytes" [ "$(request_json /hook pruned_bytes)" = 0 ]
+    check "compacted_bytes" matches "$(request_json /hook compacted_bytes)" '^[0-9]+$'
+    check "text has the files" contains "$(request_json /hook text)" "Files: 1 (1 added, 0 modified)"
+}
+
+test_stats_unknown_on_failure() {
+    # borg create fails: no statistics, borg's own error on stderr, the webhook gets null
+    new_case /full/repo-stats
+    head -c 20000000 /dev/urandom > "$case_dir/src/data.bin"
+    set_conf WEBHOOK_URL "$case_url/hook"
+    set_conf EXEC_ON_ERROR "printf '%s\n' \"\$BACKUP_REPORT\" > $case_dir/marks/error"
+    run_create
+    check "exit 2 (got $rc)" rc_is 2
+    check "no Files line" not hook_got "^Files:"
+    check "no Size line" not hook_got "^Size:"
+    check "files null" [ "$(request_json /hook files)" = null ]
+    check "borg's own error on stderr" err_has "No space left on device"
+    check "no file names on stderr" not grep -q "^[AM] " "$case_dir/err"
+}
+
+test_borg_messages_on_signal() {
+    # a signal during a borg command: what borg wrote so far still reaches stderr, the temporary file is removed
+    new_case "$work/repo-slow"
+    export SLOW_BORG=create SLOW_BORG_MARK="$case_dir/marks/slow"
+    (cd "$case_dir" && TMPDIR="$case_dir" exec "$root/create.sh" case.conf) > "$case_dir/out" 2> "$case_dir/err" &
+    local pid=$!
+    wait_for_mark slow
+    kill -TERM "$pid"
+    wait "$pid"
+    rc=$?
+    unset SLOW_BORG SLOW_BORG_MARK
+    check "exit 2 (got $rc)" rc_is 2
+    check "borg's message on stderr" err_has "fake borg: slow create still running"
+    check "interruption reported" hook_got "interrupted by a signal"
+    check "temporary file removed" [ -z "$(find "$case_dir" -maxdepth 1 -name 'borg-backup.*')" ]
 }
 
 test_extract_relative_destination() {

@@ -81,6 +81,13 @@ purpose, so an unedited copy refuses to run.
   directly as an ssh command line, as is `df -Pk ${REPO_PATH}` for the `MIN_FREE_GB` check. If `borg init`
   says the repository already exists (REPO_PATH not matching BORG_REPO), the run goes on, as it always did. `BORG_REPO` is
   what Borg itself uses, so commands use the `::archive` shorthand.
+- **Statistics come from borg's own output.** `borg create --json --list --filter=AM` (stdout: JSON read with
+  `json_number`; stderr: `A`/`M` lines counted), `borg prune --list --stats` and `borg compact --info` (the
+  "compaction freed about" line comes from the remote, prefixed `Remote:` and ending in `\r`). Their stderr
+  goes to a temporary file (`$borg_err`, removed in `on_exit`); `show_borg_err <regex>` then sends the
+  command's report lines to stdout, drops the file lists and passes everything else (warnings, errors) to
+  stderr, so cron still mails real problems. If a signal ends the script mid-command, `on_exit` shows what was
+  captured. The formats match borg 1.1 to 1.4. Borg commands get `< /dev/null`, so a question cannot wait unseen.
 - **Commands are arrays, never `eval`ed strings.** Only the user hooks are `eval`ed (configs are trusted
   code), and `config_list` evaluates a string `DIRECTORIES_TO_BACKUP` the way old versions did (`~`, `$VAR`,
   `{a,b}`, globs, quotes), so existing configs keep working. `PATTERNS_TO_EXCLUDE` strings are split on

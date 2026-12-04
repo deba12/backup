@@ -38,6 +38,30 @@ The config may be an absolute path, relative to the current directory, or relati
 7. When `MIN_FREE_GB` is set, checks the free space on the remote (needs `df` over ssh, so not with a key
    restricted to `borg serve`).
 
+## The report
+Every alert (Telegram, webhook, `$BACKUP_REPORT` in the hooks) carries the result and the run's statistics:
+```
+✅ Backup project on host: ok
+Archive: project-20261205-020000
+Files: 123456 (120 added, 45 modified)
+Size: 16.31 GB, 9.80 GB compressed, 250.12 MB new
+Pruned: 1 archive (project-20261128-020000), 240.33 MB deleted
+Compacted: 238.90 MB freed
+Free on remote: 292.10 GB
+Took: 162 s
+```
+* **Files**: files in the archive; added and modified come from borg's files cache. Borg never caches the
+  file(s) changed last in a run, so those count as added again on the next run, and after the cache is lost
+  (new machine, cleared `~/.cache/borg`) every file counts as added once. Removed files are not counted.
+* **Size**: original size, compressed, and new data: what this archive added to the repository after
+  deduplication, about what was uploaded.
+* **Pruned**: the archives prune removed and the data only they used; **Compacted**: the space compact freed
+  on the remote (borg 1.2 and later). Compact only rewrites segment files that are at least 10% unused, so it
+  can free less than prune deleted and catch up on later runs.
+* A line is left out when its step failed or did not run. The webhook gets the same numbers in bytes.
+* The log (stdout) gets borg's prune list and statistics; the names of the backed-up files are only counted,
+  never written anywhere.
+
 ## Errors and alerts
 * Every failed step is written to stderr with a timestamp; progress goes to stdout.
 * The exit code follows borg: 0 ok, 1 warnings, 2 errors.
