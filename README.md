@@ -30,7 +30,8 @@ The config may be an absolute path, relative to the current directory, or relati
 ## What a backup run does
 1. Checks over ssh that the repository exists, and creates it (`borg init --encryption repokey`) if not.
    If the server cannot be reached, the run fails instead.
-2. Runs `EXEC_BEFORE`; if it fails, the backup still runs but the run counts as failed.
+2. Runs `EXEC_BEFORE`; if it fails, the backup still runs but the run counts as failed. It can also check
+   that a dump made by another job is fresh (example in `example.conf`).
 3. `borg create` an archive named `<PROJECT_NAME>-YYYYmmdd-HHMMSS`.
 4. Runs `EXEC_AFTER`, whether the backup succeeded or not.
 5. `borg prune` the project's archives (`<PROJECT_NAME>-*`), so several projects can share a repository.
@@ -59,8 +60,9 @@ Took: 162 s
   on the remote (borg 1.2 and later). Compact only rewrites segment files that are at least 10% unused, so it
   can free less than prune deleted and catch up on later runs.
 * A line is left out when its step failed or did not run. The webhook gets the same numbers in bytes.
-* The log (stdout) gets borg's prune list and statistics; the names of the backed-up files are only counted,
-  never written anywhere.
+* The report is also written at the end of the log (stdout), with the pruned archives and borg's prune and
+  compact statistics. The names of the backed-up files are only counted, never written anywhere, and the hook
+  commands are not logged (they may hold addresses or tokens).
 
 ## Errors and alerts
 * Every failed step is written to stderr with a timestamp; progress goes to stdout.

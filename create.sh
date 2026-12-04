@@ -25,14 +25,14 @@ run_after() {
     fi
     after_pending=false
     if [ -n "${EXEC_AFTER:-}" ]; then
-        echo "Executing after backup: ${EXEC_AFTER}"
+        echo "Running EXEC_AFTER"
         export BACKUP_STATUS=$status
         ( eval "$EXEC_AFTER" )
         local after_exit=$?
         if [ "$after_exit" -ne 0 ]; then
             step_failed 2 "EXEC_AFTER failed"
         fi
-        echo "Done executing after backup"
+        echo "EXEC_AFTER done"
     fi
 }
 
@@ -75,12 +75,12 @@ borg_err=""          # file with the stderr of the last borg command, see show_b
 borg_pending=false   # true while that stderr has not been shown yet
 
 # show_borg_err [<regex>]: shows the stderr of the last borg command. Its file lists ("A path", "M path") are
-# only counted, lines matching the regex (the command's own report: statistics, archive lists) go to stdout,
+# only counted, the archives prune keeps are left out (list.sh shows them), lines matching the regex (the command's own report: statistics, archive lists) go to stdout,
 # the rest (warnings, errors) to stderr. Remote messages end with \r instead of \n.
 show_borg_err() {
     borg_pending=false
     tr '\r' '\n' < "$borg_err" | awk -v report="${1-}" '
-        /^[AM] / { next }
+        /^[AM] / || /^Keeping / { next }
         report != "" && $0 ~ report { print; next }
         /./ { print > "/dev/stderr" }'
 }
@@ -255,26 +255,28 @@ on_exit() {
         fi
     fi
     report_text
+    # the report also goes to the log, so a run's result and statistics can be read on the server
+    printf '\n%s\n\n' "$report"
     export BACKUP_STATUS=$status BACKUP_ERRORS=$errors BACKUP_REPORT=$report
     if $finished && [ "$status" -eq 0 ] && [ -n "${EXEC_ON_SUCCESS:-}" ]; then
-        echo "Executing on success: ${EXEC_ON_SUCCESS}"
+        echo "Running EXEC_ON_SUCCESS"
         ( eval "$EXEC_ON_SUCCESS" )
         local success_exit=$?
         if [ "$success_exit" -ne 0 ]; then
             echo "$(date '+%F %T') ${PROJECT_NAME:-backup}: EXEC_ON_SUCCESS failed (exit ${success_exit})" >&2
         fi
-        echo "Done executing on success"
+        echo "EXEC_ON_SUCCESS done"
     fi
     if [ "$status" -ne 0 ]; then
         if [ -n "${EXEC_ON_ERROR:-}" ]; then
-            echo "Executing on error: ${EXEC_ON_ERROR}"
+            echo "Running EXEC_ON_ERROR"
             ( eval "$EXEC_ON_ERROR" )
             local hook_exit=$?
             if [ "$hook_exit" -ne 0 ]; then
                 echo "$(date '+%F %T') ${PROJECT_NAME:-backup}: EXEC_ON_ERROR failed (exit ${hook_exit})," \
                     "nobody may have been notified" >&2
             fi
-            echo "Done executing after error"
+            echo "EXEC_ON_ERROR done"
         elif [ -z "${TELEGRAM_BOT_TOKEN:-}${WEBHOOK_URL:-}" ]; then
             echo "$(date '+%F %T') ${PROJECT_NAME:-backup}: neither EXEC_ON_ERROR nor a notification is set," \
                 "nobody was notified of this failure" >&2
@@ -340,10 +342,10 @@ echo "${create_cmd[*]}"
 after_pending=true
 before_exit=0
 if [ -n "${EXEC_BEFORE}" ]; then
-    echo "Executing before backup: ${EXEC_BEFORE}"
+    echo "Running EXEC_BEFORE"
     ( eval "$EXEC_BEFORE" )
     before_exit=$?
-    echo "Done executing before backup"
+    echo "EXEC_BEFORE done"
 fi
 
 if [ "$before_exit" -ne 0 ]; then
@@ -378,7 +380,7 @@ run_after
 
 echo "Pruning repository"
 
-# --list: which archives are kept and pruned; --stats: how much of their own data the pruned ones had
+# --list: which archives are pruned (and kept: not logged); --stats: how much of their own data the pruned ones had
 prune_cmd=(borg prune --list --stats --glob-archives "${PROJECT_NAME}-*" --keep-daily "${BORG_KEEP_DAILY}")
 
 if [ "$BORG_KEEP_WEEKLY" -gt 0 ]; then
@@ -399,7 +401,7 @@ if [ "$prune_exit" -eq 0 ]; then
     pruned_count=$(grep -c . <<< "$pruned_names")
     pruned_size=$(tr '\r' '\n' < "$borg_err" | awk '/^Deleted data:/ { sub(/^-/, "", $7); print $7, $8; exit }')
 fi
-prune_report='^(Keeping|Pruning|Would prune)|^-+$|^ +(Original size|Unique chunks)'
+prune_report='^(Pruning|Would prune)|^-+$|^ +(Original size|Unique chunks)'
 show_borg_err "${prune_report}|^(Deleted data|All archives|Chunk index):"
 if [ "$prune_exit" -ne 0 ]; then
     step_failed "$prune_exit" "borg prune failed"

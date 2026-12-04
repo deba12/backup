@@ -69,6 +69,8 @@ purpose, so an unedited copy refuses to run.
     that reported nothing (e.g. `exit 0` in a hook) is itself an error.
   - `EXEC_AFTER` runs once whenever `EXEC_BEFORE` was started, also after failures (it restarts services);
     a failing `EXEC_BEFORE` is an error but the backup still runs.
+  - Hook commands are never echoed (only "Running EXEC_…"): they may hold mail addresses or tokens, and stdout
+    is a log file. The report itself is printed at the end of every run.
   - Hooks run in a subshell (`( eval … )`), so an `exit` in a hook ends only the hook; inside the exit trap it
     would otherwise end the script with the hook's code. `on_exit` ignores SIGPIPE so a broken stdout cannot
     kill the alert.

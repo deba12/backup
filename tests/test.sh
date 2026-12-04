@@ -632,6 +632,26 @@ test_success_hook_fails() {
     check "EXEC_AFTER ran" mark after
 }
 
+test_hook_commands_not_logged() {
+    # hooks may hold addresses or tokens: the log names the hook but never prints its command
+    new_case "$work/repo-hook-log"
+    set_conf EXEC_BEFORE "true SECRET-before"
+    set_conf EXEC_AFTER "true SECRET-after"
+    set_conf EXEC_ON_SUCCESS "true SECRET-success"
+    run_create
+    check "exit 0 (got $rc)" rc_is 0
+    check "hooks named in the log" grep -q "^Running EXEC_ON_SUCCESS$" "$case_dir/out"
+    check "no hook command in the log" not grep -q SECRET "$case_dir/out" "$case_dir/err"
+    new_case /full/repo-hook-log
+    head -c 20000000 /dev/urandom > "$case_dir/src/data.bin"
+    set_conf EXEC_ON_ERROR "true SECRET-error"
+    run_create
+    check "exit 2 (got $rc)" rc_is 2
+    check "error hook named in the log" grep -q "^Running EXEC_ON_ERROR$" "$case_dir/out"
+    check "no error hook command in the log" not grep -q SECRET "$case_dir/out" "$case_dir/err"
+    check "failure report in the log" grep -q "^❌ Backup demo on .*: failed$" "$case_dir/out"
+}
+
 test_success_hook_not_from_environment() {
     new_case "$work/repo-success-env"
     EXEC_ON_SUCCESS="touch $case_dir/marks/leaked" run_create
@@ -668,7 +688,9 @@ test_stats() {
     check "second run: compacted" success_got "^Compacted: [0-9.]* [kMG]\{0,1\}B freed$"
     check "one archive left" eq "$(archives "$work/repo-stats")" 1
     check "no file names in the log" not grep -q "^[AM] " "$case_dir/out"
-    check "prune list in the log" grep -q "^Pruning archive" "$case_dir/out"
+    check "pruned archives in the log" grep -q "^Pruning archive" "$case_dir/out"
+    check "kept archives not in the log" not grep -q "^Keeping" "$case_dir/out"
+    check "report at the end of the log" grep -q "^Pruned: 1 archive (${first})" "$case_dir/out"
     check "compact result in the log" grep -q "compaction freed about" "$case_dir/out"
     check "nothing on stderr" [ ! -s "$case_dir/err" ]
 }
