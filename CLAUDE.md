@@ -5,59 +5,92 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 A few Bash wrappers around [BorgBackup](https://www.borgbackup.org/) that back up directories to a remote
-Borg repository over SSH, driven by one shell config file per project. There is no build step, no test suite
-and no lint config. The scripts carry `# shellcheck` directives, so check changes with ShellCheck, run in
-Docker (the `test-php` image has no ShellCheck):
+Borg repository over SSH, driven by one shell config file per project. No build step.
+
+## Tests
+
+Functional tests (`tests/test.sh`) run `create.sh` and `extract.sh` against real Borg 1.2 in a capped Docker
+container (`tests/run.sh` builds the `test-borgscripts` image on first use and applies the usual limits).
+`tests/fake-ssh` stands in for ssh: it drops the host and runs the remote command locally
+(`FAKE_SSH_FAIL=1` = unreachable host, `FAKE_SSH_DENY=<cmd>` = restricted shell refusing a command). A wrapper
+`borg` fails a chosen subcommand with `FAIL_BORG=<subcommand>`. Heartbeat and notifications go with the real
+curl or wget to `tests/http-sink.py`, a local HTTP server that logs each request (paths with `/fail` get 500);
+`request_json` reads what arrived, wrappers log the tools' command lines, and `path_without_curl` /
+`path_without_http` hide the tools. `/full` is a 10 MB tmpfs for full-disk cases. Borg reaches the test repositories as `ssh://…` through
+`fake-ssh` and `borg serve`; the tests read them by local path (`BORG_RELOCATED_REPO_ACCESS_IS_OK=yes`).
 
 ```shell
-docker run --rm --name test-backup-shellcheck-$(date +%H%M) \
-  --cpus=4 --cpuset-cpus=0-3 --memory=4g --memory-swap=4g \
-  -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:stable -x *.sh
+tests/run.sh                                         # all functional tests
+tests/run.sh functional test_disk_full test_after_fails   # chosen tests
+tests/run.sh lint                                    # ShellCheck over all scripts
 ```
+
+Every behaviour of `create.sh` around failures has a test; add one with each change.
+
+This repo deliberately uses its own small image (`tests/Dockerfile`) and runner instead of the shared `test-php`
+image and its `run.sh`, which have no Borg; the runner applies the same caps, `test-` naming and two-container
+limit. The user chose this exception; keep it.
 
 ## Usage
 
 Every script takes the project config as its first argument:
 
 ```shell
-./create.sh project.conf                  # create archive, then prune
+./create.sh project.conf                  # backup, prune, compact, free-space check
 ./list.sh project.conf                    # borg list
 ./extract.sh project.conf <dest> <archive>
 ./key-export.sh project.conf              # borg key export (repokey backup)
 ```
 
-`example.conf` is the template. It ends with `echo "Remove me"; exit 2` on purpose, so an unedited copy
-refuses to run; the copy must drop those lines. `README.md` documents each variable.
+`example.conf` is the template and documents every variable. It ends with `echo "Remove me"; exit 2` on
+purpose, so an unedited copy refuses to run.
 
 ## How the scripts fit together
 
 - **`include.sh` is sourced, never run.** Each entry script sets `dirname="$(dirname "$0")"` and then sources
-  it; `include.sh` relies on that variable. It unsets all config variables (so nothing leaks in from the
-  environment), sources the config, checks that `borg` is installed, validates the required variables and
-  fills in defaults (`PROJECT_NAME` from the config file name, `BORG_RSH="ssh -i ~/.ssh/id_rsa"`, keep
-  7 daily / 4 weekly / 6 monthly, `BORG_COMPRESSION=zstd`). New config variables need a line in its `unset`
-  block, a default or check here, and an entry in `example.conf` and `README.md`.
-- **Config lookup:** `./$1` relative to the current directory first, then `$dirname/$1` (the script's
-  directory). `extract.sh` `cd`s into the script directory before sourcing, so for it both resolve there, and
-  the extract destination `$2` is also relative to the script directory.
-- **The config is plain shell, sourced with `.`**, and `EXEC_BEFORE`, `EXEC_AFTER`, `EXEC_ON_ERROR` are
-  `eval`ed. Configs are trusted code.
-- **`create.sh`** checks whether the repository exists by running `${BORG_RSH} ${CONNECTION_STRING} test -e
-  ${REPO_PATH}/config` over SSH (deliberately not `borg check`, which is far too slow), and creates it with
-  `mkdir -p` + `borg init --encryption repokey` if missing. `BORG_RSH` is therefore used both by Borg and
-  directly as an SSH command, so it must be an ssh-style command line. `BORG_REPO` (usually
-  `${CONNECTION_STRING}:${REPO_PATH}`) is what Borg itself uses, so commands use the `::archive` shorthand.
-- **`borg create` and `borg prune` commands are built as strings and `eval`ed**; exclude patterns are
-  wrapped in single quotes. Keep quoting in mind when touching this.
-- **Archives are named `${PROJECT_NAME}-YYYYmmdd-HHMMSS`** and prune uses
-  `--glob-archives '${PROJECT_NAME}-*'`, so several projects can share one repository without pruning each
-  other. A keep-weekly or keep-monthly of `0` omits that option.
-- **Hooks and exit status:** `EXEC_BEFORE` runs before `borg create`; `EXEC_AFTER` runs after a successful
-  create, `EXEC_ON_ERROR` after a failed one (prune failures do not trigger it). Prune runs either way. The
-  exit code is the larger of the create and prune codes, following Borg's convention (0 ok, 1 warning,
-  2 error); config and argument errors also exit 2.
+  it. It unsets all config variables (so nothing leaks in from the environment), sources the config (absolute
+  path, else relative to the current directory, else to the script's directory), checks that `borg` is
+  installed, validates the variables and fills in defaults. A new config variable needs a line in its `unset`
+  block, a default or check there, and an entry in `example.conf`.
+- **Errors go through `die`.** `include.sh` defines a plain `die` (stderr, exit 2) only if the caller has not;
+  `create.sh` defines its own so that configuration errors also reach `EXEC_ON_ERROR`.
+- **`create.sh` failure handling is the core of this repo** (a full remote disk once went unnoticed for months):
+  - `step_failed <code> <message>` writes a timestamped line to stderr, appends to `$errors` and raises
+    `$status` (Borg's convention: 0 ok, 1 warning, 2 error). Every failing step must call it.
+  - One `EXIT` trap (`on_exit`) handles every way out, including `die` and signals (INT TERM HUP QUIT PIPE):
+    it runs `EXEC_AFTER` if still pending, pings `HEARTBEAT_URL` only when `finished=true` (set at the very
+    end of the script) and `$status` ≤ 1, otherwise runs `EXEC_ON_ERROR` with
+    `BACKUP_STATUS`/`BACKUP_ERRORS`/`BACKUP_REPORT` (after a clean finish `EXEC_ON_SUCCESS` instead), then
+    `notify` (Telegram and/or a JSON POST to `WEBHOOK_URL`; on success only with `NOTIFY_ON=always`). Hook or notification failures are reported on stderr.
+  - All HTTP goes through `http_request <url> [json]`: curl, else GNU wget (`$http_client`, chosen in
+    `include.sh`; busybox wget lacks `-i`/`-t`). URLs that may hold secrets (heartbeat, Telegram token,
+    webhook) go in on stdin (`curl -K -`, `wget -i -`), never on a command line; the tests check that.
+    Telegram is sent as JSON so wget needs no URL-encoding. JSON is built with `json_string`. An exit before the end
+    that reported nothing (e.g. `exit 0` in a hook) is itself an error.
+  - `EXEC_AFTER` runs once whenever `EXEC_BEFORE` was started, also after failures (it restarts services);
+    a failing `EXEC_BEFORE` is an error but the backup still runs.
+  - Hooks run in a subshell (`( eval … )`), so an `exit` in a hook ends only the hook; inside the exit trap it
+    would otherwise end the script with the hook's code. `on_exit` ignores SIGPIPE so a broken stdout cannot
+    kill the alert.
+  - `include.sh` checks the config with `bash -n` before sourcing it; an unreadable `borg --version` is an
+    error (compact would silently be skipped).
+- **Repository check:** `${BORG_RSH} ${CONNECTION_STRING} test -e ${REPO_PATH}/config` over SSH (deliberately
+  not `borg check`, far too slow). Only 255 (ssh failed) is an error; any other non-zero goes to `mkdir -p` +
+  `borg init --encryption repokey`, because a restricted remote shell may refuse `test` or `mkdir`. Direct
+  ssh calls take `< /dev/null`, so they cannot eat the stdin of a loop that calls the script. `BORG_RSH` is thus used both by Borg and
+  directly as an ssh command line, as is `df -Pk ${REPO_PATH}` for the `MIN_FREE_GB` check. If `borg init`
+  says the repository already exists (REPO_PATH not matching BORG_REPO), the run goes on, as it always did. `BORG_REPO` is
+  what Borg itself uses, so commands use the `::archive` shorthand.
+- **Commands are arrays, never `eval`ed strings.** Only the user hooks are `eval`ed (configs are trusted
+  code), and `config_list` evaluates a string `DIRECTORIES_TO_BACKUP` the way old versions did (`~`, `$VAR`,
+  `{a,b}`, globs, quotes), so existing configs keep working. `PATTERNS_TO_EXCLUDE` strings are split on
+  whitespace and never expanded (an old unquoted loop glob-expanded them against the current directory).
+  Either setting may be a bash array for items with spaces.
+- **Archives are named `${PROJECT_NAME}-YYYYmmdd-HHMMSS`** and prune uses `--glob-archives
+  '${PROJECT_NAME}-*'`, so several projects can share one repository. A keep-weekly or keep-monthly of `0`
+  omits that option. `borg compact` follows prune on Borg ≥ 1.2, where prune alone frees no space.
 
 ## Other files
 
-- `vzborg.sh` (on the `vzborg` branch) is a standalone third-party Proxmox (vzdump + Borg) tool. Nothing else here uses
-  it, and it reads its own config from `/etc/vzborg/`.
+- `vzborg.sh` (on the `vzborg` branch) is a standalone third-party Proxmox (vzdump + Borg) tool. Nothing else
+  here uses it, and it reads its own config from `/etc/vzborg/`.

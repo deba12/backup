@@ -1,0 +1,29 @@
+#!/bin/bash
+# Stands in for ssh in the tests: drops the options and the host, runs the remote command locally.
+# FAKE_SSH_FAIL=1 makes it fail like an unreachable host (exit 255).
+# FAKE_SSH_DENY=<command>[,<command>...] refuses those remote commands with exit $FAKE_SSH_DENY_CODE (default 1),
+# like a restricted shell. FAKE_SSH_EAT_STDIN=1 reads all of stdin like real ssh does (not for borg serve).
+if [ "${FAKE_SSH_FAIL:-}" = 1 ]; then
+    echo "ssh: connect to host: Connection refused" >&2
+    exit 255
+fi
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -i|-o|-p|-l) shift 2 ;;
+        -*) shift ;;
+        *) shift; break ;; # the host
+    esac
+done
+for denied in $(echo "${FAKE_SSH_DENY:-}" | tr ',' ' '); do
+    if [ "$1" = "$denied" ]; then
+        echo "Command not allowed: $1" >&2
+        exit "${FAKE_SSH_DENY_CODE:-1}"
+    fi
+done
+if [ "${FAKE_SSH_EAT_STDIN:-}" = 1 ] && [ "$1" != borg ]; then
+    sh -c "$*"
+    rc=$?
+    cat > /dev/null
+    exit "$rc"
+fi
+exec sh -c "$*"

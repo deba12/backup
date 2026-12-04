@@ -2,20 +2,17 @@
 
 dirname="$(dirname "$0")";
 
-cd "$dirname" || exit 255;
-
 . "$dirname/include.sh"
 
 if [ ! "$2" ]; then
-    echo "Missing second argument extract path"
-    exit 2
+    die "Missing second argument extract path"
 fi
 
 if [ ! "$3" ]; then
-    echo "Missing third argument archive"
-    exit 2
+    die "Missing third argument archive"
 fi
 
-cd "$2" || exit 2;
+# the destination is relative to the current directory
+cd "$2" || die "Cannot change to the extract path $2"
 
 borg extract ::"${3}"
